@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Neon Breakout</title>
+    <style>
+        :root {
+            --neon-blue: #00f0ff;
+            --neon-red: #ff073a;
+            --neon-green: #00ff7f;
+            --neon-yellow: #fefe07;
+            --neon-purple: #ae00ff;
+            --background-color: #000;
+        }
+
+        html, body {
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            background-color: var(--background-color);
+            font-family: 'Press Start 2P', cursive; /* A pixel-art font if available, otherwise fallback */
+            color: var(--neon-blue);
+            text-shadow: 0 0 5px var(--neon-blue), 0 0 10px var(--neon-blue), 0 0 15px var(--neon-blue);
+        }
+
+        @font-face {
+            font-family: 'Press Start 2P';
+            src: url('https://fonts.gstatic.com/s/pressstart2p/v15/8atNGn0x-CQwJI9kVgNH5l_oqg.woff2') format('woff2');
+            font-weight: 400;
+            font-style: normal;
+        }
+
+        canvas {
+            display: block;
+            background-color: var(--background-color);
+            cursor: none;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* Basic glow animation for elements */
+        @keyframes neon-pulse {
+            0% { box-shadow: 0 0 5px var(--neon-blue), 0 0 15px var(--neon-blue), 0 0 30px var(--neon-blue); }
+            50% { box-shadow: 0 0 7px var(--neon-blue), 0 0 20px var(--neon-blue), 0 0 35px var(--neon-blue); }
+            100% { box-shadow: 0 0 5px var(--neon-blue), 0 0 15px var(--neon-blue), 0 0 30px var(--neon-blue); }
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        let audioContext;
+        let paddleHitSoundBuffer;
+        let brickHitSoundBuffer;
+        let wallHitSoundBuffer;
+        let gameOverSoundBuffer;
+        let gameWinSoundBuffer;
+
+        let rightPressed = false;
+        let leftPressed = false;
+
+        let gameState = 'STOPPED'; // 'STOPPED', 'PLAYING', 'GAME_OVER_WIN', 'GAME_OVER_LOSE'
+
+        // Game parameters
+        let ball = {};
+        let paddle = {};
+        let bricks = [];
+
+        const brickRowCount = 5;
+        const brickColumnCount = 7;
+        const brickWidth = 75;
+        const brickHeight = 20;
+        const brickPadding = 10;
+        const brickOffsetTop = 30;
+        const brickOffsetLeft = 30;
+
+        let score = 0;
+        let lives = 3;
+        let level = 1;
+        const maxLevels = 3;
+
+        const neonColors = [
+            'var(--neon-blue)',
+            'var(--neon-red)',
+            'var(--neon-green)',
+            'var(--neon-yellow)',
+            'var(--neon-purple)'
+        ];
+
+        // --- Utility Functions ---
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+
+            // Re-center paddle and ball relative to new canvas size
+            if (gameState !== 'PLAYING') {
+                paddle.x = (canvas.width - paddle.width) / 2;
+                ball.x = canvas.width / 2;
+                ball.y = canvas.height - paddle.height - ball.radius - 10;
+            }
+            // Recalculate brick positions if dynamic (for simplicity, we assume fixed count and just scale via canvas)
+        }
+
+        // --- Audio Functions (Web Audio API) ---
+        function initAudio() {
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                // Pre-create some simple sound buffers
+                paddleHitSoundBuffer = createSoundBuffer(440, 0.08, 'sine', 0.8, 0.01);
+                brickHitSoundBuffer = createSoundBuffer(660, 0.05, 'triangle', 0.7, 0.005);
+                wallHitSoundBuffer = createSoundBuffer(330, 0.07, 'square', 0.6, 0.01);
+                gameOverSoundBuffer = createSoundBuffer(220, 0.5, 'sawtooth', 0.9, 0.05, true); // Descending tone
+                gameWinSoundBuffer = createSoundBuffer(880, 0.7, 'sine', 1.0, 0.05, false, true); // Ascending tone
+            }
+        }
+
+        function createSoundBuffer(frequency, duration, type, gainValue, attackTime, isDescending = false, isAscending = false) {
+            if (!audioContext) return;
+
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.type = type;
+            gainNode.gain.setValueAtTime(0, audioContext.currentTime);
+            gainNode.gain.linearRampToValueAtTime(gainValue, audioContext.currentTime + attackTime);
+            gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + duration);
+
+            if (isDescending) {
+                oscillator.frequency.setValueAtTime(frequency * 1.5, audioContext.currentTime);
+                oscillator.frequency.linearRampToValueAtTime(frequency * 0.5, audioContext.currentTime + duration);
+            } else if (isAscending) {
+                oscillator.frequency.setValueAtTime(frequency * 0.5, audioContext.currentTime);
+                oscillator.frequency.linearRampToValueAtTime(frequency * 1.5, audioContext.currentTime + duration);
+            } else {
+                oscillator.frequency.setValueAtTime(frequency, audioContext.currentTime);
+            }
+
+            oscillator.start(audioContext.currentTime);
+            oscillator.stop(audioContext.currentTime + duration);
+
+            return { oscillator, gainNode }; // Return to allow re-triggering (though for simple sounds, recreating is fine)
+        }
+
+        function playSound(buffer) {
+            if (!audioContext || !buffer) return;
+
+            const source = audioContext.createBufferSource();
+            // This setup re-creates and plays the sound. For simple, short sounds, this is fine.
+            // For more complex sounds, using the pre-created buffer (like `createSoundBuffer` returns)
+            // would involve stopping and starting its internal oscillator if it wasn't already stopped.
+            // For now, simpler direct creation on play:
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+            
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.type = buffer.oscillator.type;
+            gainNode.gain.setValueAtTime(0, audioContext.currentTime);
+            gainNode.gain.linearRampToValueAtTime(buffer.gainNode.gain.value, audioContext.currentTime + 0.01); // Quick attack
+            gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + buffer.oscillator.context.currentTime + buffer.oscillator.playbackRate.value); // Roughly equivalent duration
+            
+            if (buffer.oscillator.frequency.numberOfItems === 1) { // If frequency is constant
+                 oscillator.frequency.setValueAtTime(buffer.oscillator.frequency.value, audioContext.currentTime);
+            } else { // If frequency ramped
+                // Re-create the ramp logic
+                if (buffer === gameOverSoundBuffer) {
+                    oscillator.frequency.setValueAtTime(buffer.oscillator.frequency.value * 1.5, audioContext.currentTime);
+                    oscillator.frequency.linearRampToValueAtTime(buffer.oscillator.frequency.value * 0.5, audioContext.currentTime + 0.5);
+                } else if (buffer === gameWinSoundBuffer) {
+                    oscillator.frequency.setValueAtTime(buffer.oscillator.frequency.value * 0.5, audioContext.currentTime);
+                    oscillator.frequency.linearRampToValueAtTime(buffer.oscillator.frequency.value * 1.5, audioContext.currentTime + 0.7);
+                } else {
+                     oscillator.frequency.setValueAtTime(buffer.oscillator.frequency.value, audioContext.currentTime);
+                }
+            }
+
+
+            oscillator.start(audioContext.currentTime);
+            oscillator.stop(audioContext.currentTime + (buffer === gameOverSoundBuffer ? 0.5 : (buffer === gameWinSoundBuffer ? 0.7 : 0.1))); // Explicit duration
+        }
+
+
+        // --- Game Initialization ---
+        function initGameObjects() {
+            paddle = {
+                width: 100,
+                height: 15,
+                x: (canvas.width - 100) / 2,
+                y: canvas.height - 30,
+                speed: 7,
+                dx: 0
+            };
+
+            ball = {
+                radius: 10,
+                x: canvas.width / 2,
+                y: paddle.y - 10,
+                dx: (Math.random() * 2 - 1) * 3 * (level * 0.5 + 0.5), // Slightly randomized initial direction
+                dy: -3 * (level * 0.5 + 0.5), // Ball speed increases with level
+                speed: 1 // Actual speed is handled by dx/dy magnitude
+            };
+            
+            lives = 3;
+            score = 0;
+            level = 1;
+            createBricks();
+        }
+
+        function createBricks() {
+            bricks = [];
+            for (let c = 0; c < brickColumnCount; c++) {
+                bricks[c] = [];
+                for (let r = 0; r < brickRowCount; r++) {
+                    bricks[c][r] = { x: 0, y: 0, status: 1, colorIndex: Math.floor(Math.random() * neonColors.length) };
+                }
+            }
+        }
+
+        function resetBallPaddle() {
+            ball.x = canvas.width / 2;
+            ball.y = paddle.y - ball.radius;
+            ball.dx = (Math.random() * 2 - 1) * 3 * (level * 0.5 + 0.5);
+            ball.dy = -3 * (level * 0.5 + 0.5);
+            paddle.x = (canvas.width - paddle.width) / 2;
+        }
+
+        function nextLevel() {
+            level++;
+            if (level > maxLevels) {
+                gameState = 'GAME_OVER_WIN';
+            } else {
+                alert(`Level ${level} complete! Get ready for the next challenge!`);
+                createBricks();
+                resetBallPaddle();
+                ball.dx *= 1.2; // Increase speed slightly
+                ball.dy *= 1.2;
+            }
+        }
+
+        // --- Drawing Functions ---
+        function drawBall() {
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+            ctx.fillStyle = 'var(--neon-blue)';
+            ctx.shadowColor = 'var(--neon-blue)';
+            ctx.shadowBlur = 15;
+            ctx.fill();
+            ctx.closePath();
+            ctx.shadowBlur = 0; // Reset shadow
+        }
+
+        function drawPaddle() {
+            ctx.beginPath();
+            ctx.rect(paddle.x, paddle.y, paddle.width, paddle.height);
+            ctx.fillStyle = 'var(--neon-green)';
+            ctx.shadowColor = 'var(--neon-green)';
+            ctx.shadowBlur = 20;
+            ctx.fill();
+            ctx.closePath();
+            ctx.shadowBlur = 0;
+        }
+
+        function drawBricks() {
+            for (let c = 0; c < brickColumnCount; c++) {
+                for (let r = 0; r < brickRowCount; r++) {
+                    if (bricks[c][r].status === 1) {
+                        const brickX = (c * (brickWidth + brickPadding)) + brickOffsetLeft;
+                        const brickY = (r * (brickHeight + brickPadding)) + brickOffsetTop;
+                        bricks[c][r].x = brickX;
+                        bricks[c][r].y = brickY;
+                        ctx.beginPath();
+                        ctx.rect(brickX, brickY, brickWidth, brickHeight);
+                        const brickColor = neonColors[bricks[c][r].colorIndex];
+                        ctx.fillStyle = brickColor;
+                        ctx.shadowColor = brickColor;
+                        ctx.shadowBlur = 10;
+                        ctx.fill();
+                        ctx.closePath();
+                        ctx.shadowBlur = 0;
+                    }
+                }
+            }
+        }
+
+        function drawScore() {
+            ctx.font = '20px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-yellow)';
+            ctx.textShadow = '0 0 5px var(--neon-yellow)';
+            ctx.fillText('Score: ' + score, 8, 25);
+        }
+
+        function drawLives() {
+            ctx.font = '20px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-red)';
+            ctx.textShadow = '0 0 5px var(--neon-red)';
+            ctx.fillText('Lives: ' + lives, canvas.width - 120, 25);
+        }
+
+        function drawLevel() {
+            ctx.font = '20px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-purple)';
+            ctx.textShadow = '0 0 5px var(--neon-purple)';
+            ctx.fillText('Level: ' + level, canvas.width / 2 - 50, 25);
+        }
+
+        function drawStartScreen() {
+            ctx.font = '40px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-blue)';
+            ctx.shadowColor = 'var(--neon-blue)';
+            ctx.shadowBlur = 15;
+            ctx.textAlign = 'center';
+            ctx.fillText('NEON BREAKOUT', canvas.width / 2, canvas.height / 2 - 50);
+            ctx.font = '24px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-green)';
+            ctx.shadowColor = 'var(--neon-green)';
+            ctx.fillText('CLICK / TAP TO START', canvas.width / 2, canvas.height / 2 + 20);
+            ctx.shadowBlur = 0;
+        }
+
+        function drawGameOverScreen(message) {
+            ctx.font = '50px "Press Start 2P"';
+            ctx.fillStyle = (gameState === 'GAME_OVER_WIN') ? 'var(--neon-yellow)' : 'var(--neon-red)';
+            ctx.shadowColor = (gameState === 'GAME_OVER_WIN') ? 'var(--neon-yellow)' : 'var(--neon-red)';
+            ctx.shadowBlur = 20;
+            ctx.textAlign = 'center';
+            ctx.fillText(message, canvas.width / 2, canvas.height / 2 - 50);
+            ctx.font = '24px "Press Start 2P"';
+            ctx.fillStyle = 'var(--neon-purple)';
+            ctx.shadowColor = 'var(--neon-purple)';
+            ctx.fillText('CLICK / TAP TO RESTART', canvas.width / 2, canvas.height / 2 + 20);
+            ctx.shadowBlur = 0;
+        }
+
+        // --- Game Logic Functions ---
+        function collisionDetection() {
+            for (let c = 0; c < brickColumnCount; c++) {
+                for (let r = 0; r < brickRowCount; r++) {
+                    const b = bricks[c][r];
+                    if (b.status === 1) {
+                        if (ball.x > b.x && ball.x < b.x + brickWidth && ball.y > b.y && ball.y < b.y + brickHeight) {
+                            ball.dy = -ball.dy;
+                            b.status = 0;
+                            score++;
+                            playSound(brickHitSoundBuffer);
+                            if (score === brickRowCount * brickColumnCount * level) {
+                                if (level < maxLevels) {
+                                    nextLevel();
+                                } else {
+                                    gameState = 'GAME_OVER_WIN';
+                                    playSound(gameWinSoundBuffer);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        function update() {
+            // Ball movement
+            ball.x += ball.dx;
+            ball.y += ball.dy;
+
+            // Wall collision (left/right)
+            if (ball.x + ball.dx > canvas.width - ball.radius || ball.x + ball.dx < ball.radius) {
+                ball.dx = -ball.dx;
+                playSound(wallHitSoundBuffer);
+            }
+
+            // Wall collision (top)
+            if (ball.y + ball.dy < ball.radius) {
+                ball.dy = -ball.dy;
+                playSound(wallHitSoundBuffer);
+            } else if (ball.y + ball.dy > canvas.height - ball.radius) {
+                // Ball hits bottom wall (lose a life)
+                lives--;
+                if (!lives) {
+                    gameState = 'GAME_OVER_LOSE';
+                    playSound(gameOverSoundBuffer);
+                } else {
+                    resetBallPaddle();
+                }
+            }
+
+            // Paddle collision
+            if (ball.y + ball.radius > paddle.y &&
+                ball.x > paddle.x &&
+                ball.x < paddle.x + paddle.width) {
+                // Adjust angle based on where it hit the paddle
+                const hitPoint = ball.x - (paddle.x + paddle.width / 2);
+                ball.dx = hitPoint * 0.1 * (level * 0.5 + 0.5); // More dynamic bounce
+                ball.dy = -ball.dy;
+                playSound(paddleHitSoundBuffer);
+            }
+
+            // Paddle movement
+            if (rightPressed && paddle.x < canvas.width - paddle.width) {
+                paddle.x += paddle.speed;
+            } else if (leftPressed && paddle.x > 0) {
+                paddle.x -= paddle.speed;
+            }
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear canvas
+
+            if (gameState === 'STOPPED') {
+                drawStartScreen();
+            } else if (gameState === 'PLAYING') {
+                drawBricks();
+                drawBall();
+                drawPaddle();
+                drawScore();
+                drawLives();
+                drawLevel();
+                collisionDetection();
+                update();
+            } else if (gameState === 'GAME_OVER_LOSE') {
+                drawGameOverScreen('GAME OVER');
+            } else if (gameState === 'GAME_OVER_WIN') {
+                drawGameOverScreen('YOU WIN!');
+            }
+        }
+
+        // --- Game Loop ---
+        function gameLoop() {
+            draw();
+            requestAnimationFrame(gameLoop);
+        }
+
+        // --- Event Listeners ---
+        function keyDownHandler(e) {
+            if (e.key === 'Right' || e.key === 'ArrowRight') {
+                rightPressed = true;
+            } else if (e.key === 'Left' || e.key === 'ArrowLeft') {
+                leftPressed = true;
+            }
+        }
+
+        function keyUpHandler(e) {
+            if (e.key === 'Right' || e.key === 'ArrowRight') {
+                rightPressed = false;
+            } else if (e.key === 'Left' || e.key === 'ArrowLeft') {
+                leftPressed = false;
+            }
+        }
+
+        function mouseMoveHandler(e) {
+            if (gameState === 'PLAYING') {
+                const relativeX = e.clientX - canvas.offsetLeft;
+                if (relativeX > 0 && relativeX < canvas.width) {
+                    paddle.x = relativeX - paddle.width / 2;
+                    if (paddle.x < 0) paddle.x = 0;
+                    if (paddle.x > canvas.width - paddle.width) paddle.x = canvas.width - paddle.width;
+                }
+            }
+        }
+
+        function touchMoveHandler(e) {
+            if (gameState === 'PLAYING' && e.touches.length > 0) {
+                e.preventDefault(); // Prevent scrolling
+                const touchX = e.touches[0].clientX - canvas.offsetLeft;
+                if (touchX > 0 && touchX < canvas.width) {
+                    paddle.x = touchX - paddle.width / 2;
+                    if (paddle.x < 0) paddle.x = 0;
+                    if (paddle.x > canvas.width - paddle.width) paddle.x = canvas.width - paddle.width;
+                }
+            }
+        }
+
+        function handleClick(e) {
+            if (gameState === 'STOPPED' || gameState === 'GAME_OVER_WIN' || gameState === 'GAME_OVER_LOSE') {
+                initAudio(); // Initialize audio context on first user interaction
+                initGameObjects(); // Reset game objects and state for a new game
+                gameState = 'PLAYING';
+            }
+        }
+
+        document.addEventListener('keydown', keyDownHandler, false);
+        document.addEventListener('keyup', keyUpHandler, false);
+        document.addEventListener('mousemove', mouseMoveHandler, false);
+        document.addEventListener('touchstart', handleClick, { passive: false }); // Tap to start (and move paddle)
+        document.addEventListener('touchmove', touchMoveHandler, { passive: false }); // Mobile paddle control
+        canvas.addEventListener('click', handleClick, false); // Desktop click to start
+
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas(); // Initial canvas setup
+
+        // Start the game loop
+        gameLoop();
+    </script>
+</body>
+</html>
